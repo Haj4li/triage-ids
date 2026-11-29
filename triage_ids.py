@@ -26,9 +26,24 @@ WHAT THIS IMPLEMENTS
  3. DISTRIBUTION-FREE RISK CONTROL.  The Stage-1 escalation threshold is chosen
     by Risk-Controlling Prediction Sets / Learn-then-Test (Bates et al. JACM
     2021; Angelopoulos et al. AoAS 2025) using a Hoeffding-Bentkus upper
-    confidence bound and fixed-sequence testing.  Guarantee:
+    confidence bound and fixed-sequence testing.  With s(x) the Stage-1
+    uncertainty, yhat1 its prediction and lambda the escalation threshold,
+    two risks can be controlled (CONFIG['risk_type']):
 
-        P( FNR among Stage-1 auto-cleared flows  <=  delta )  >=  1 - gamma
+      'unconditional' (default; the article's main results)
+          R(lambda) = P( y = 1, yhat1 = 0, s(x) <= lambda )
+          = share of ALL flows that are attacks auto-cleared as benign by
+            Stage 1.  It scales with attack prevalence pi.
+      'fnr'
+          FNR1(lambda) = P( yhat1 = 0, s(x) <= lambda | y = 1 ) = R(lambda)/pi
+          = share of ATTACKS that Stage 1 auto-clears as benign, i.e. the
+            false-negative rate contributed by Stage 1.  Calibrated on the
+            attack flows of the calibration set only; independent of pi.
+
+    Guarantee (exchangeable calibration and test data):
+        P( risk(lambda_hat) <= delta ) >= 1 - gamma.
+    The end-to-end false-negative rate of the cascade also includes errors
+    made by Stage 2 on escalated flows; it is not what this bound controls.
 
  4. ADAPTIVE PREDICTION SETS.  Stage 2 emits a conformal set of candidate attack
     classes with a coverage guarantee (Romano, Sesia & Candes, NeurIPS 2020),
@@ -171,7 +186,8 @@ CONFIG: Dict[str, Any] = {
     "drop_leaky_cic":    True,        # drop Flow ID / IPs / Timestamp
 
     # ---- risk-control targets (THE headline knobs) -----------------------
-    "delta_stage1":      0.01,   # max FNR contributed by Stage-1 auto-clear
+    "risk_type":         "unconditional",  # or "fnr"; see the header
+    "delta_stage1":      0.01,   # target for the Stage-1 risk (risk_type)
     "gamma":             0.10,   # 1-gamma confidence on the risk bound
     "alpha_aps":         0.05,   # 1-alpha coverage for Stage-2 class sets
     "analyst_budget":    0.02,   # fraction of flows a human can review
@@ -819,7 +835,9 @@ def select_threshold_rcps(scores: np.ndarray,
 
         P( R(lambda) <= delta ) >= 1 - gamma
 
-    where R(lambda) = E[ loss_indicator * 1{score <= lambda} ].
+    where R(lambda) = E[ loss_indicator * 1{score <= lambda} ] over the
+    calibration points passed in: all calibration flows for the unconditional
+    risk, the attack flows only for the Stage-1 FNR (see CONFIG['risk_type']).
 
     `scores` is the Stage-1 uncertainty (escalate when score > lambda), and
     `loss_indicator` is 1 for calibration points that WOULD be a costly error if
@@ -845,7 +863,7 @@ def select_threshold_rcps(scores: np.ndarray,
     any_admissible = False
     for lam in grid:
         cleared = scores <= lam
-        risk = float(np.mean(loss_indicator * cleared))   # unconditional risk
+        risk = float(np.mean(loss_indicator * cleared))   # empirical risk
         p = hoeffding_bentkus_pvalue(risk, n, delta)
         trace.append((float(lam), risk, float(cleared.mean()), p))
         if p <= gamma:
@@ -1035,8 +1053,9 @@ def evaluate_conformal_sets(sets: np.ndarray, y_true_idx: np.ndarray,
 class TriageCascade:
     """
     Tier 1  Fast probabilistic filter.  Auto-clears flows whose Stage-1
-            uncertainty is below a conformally-chosen threshold lambda1, with a
-            distribution-free bound on the false negatives this creates.
+            uncertainty is below a risk-controlled threshold lambda1, with a
+            distribution-free bound on the Stage-1 risk selected by
+            CONFIG['risk_type'] (unconditional missed-attack risk, or FNR).
 
     Tier 2  Deep analyzer on escalated flows.  Emits a binary decision plus a
             conformal set of candidate attack classes.
@@ -1082,6 +1101,12 @@ class TriageCascade:
         scores = u1[signal]
         # loss: an attack that Stage 1 would call benign
         miss = ((ycal1_bin == 1) & (u1["pred"] == 0)).astype(float)
+        if CONFIG.get("risk_type", "unconditional") == "fnr":
+            # Stage-1 FNR: the same loss, averaged over attack flows only.
+            att = ycal1_bin == 1
+            scores, miss = scores[att], miss[att]
+        elif CONFIG.get("risk_type", "unconditional") != "unconditional":
+            raise ValueError("CONFIG['risk_type'] must be 'unconditional' or 'fnr'")
 
         # retained so the operating point can be re-derived for any delta
         # without re-scoring the calibration set
@@ -1920,6 +1945,129 @@ def prepare_data(data_dir: str = DATA_DIR) -> None:
 
 
 # ==============================================================================
+# STAGE-1 FALSE-NEGATIVE-RATE CONTROL (article Table 7)
+# ==============================================================================
+# The main results control the UNCONDITIONAL Stage-1 risk
+#     R(lambda) = P(y = 1, yhat1 = 0, s(x) <= lambda),
+# the share of all flows that are attacks auto-cleared as benign by Stage 1.
+# It depends on attack prevalence pi.  This experiment calibrates the same
+# cascade to control the Stage-1 false-negative rate instead,
+#     FNR1(lambda) = P(yhat1 = 0, s(x) <= lambda | y = 1) = R(lambda) / pi,
+# by running the identical risk-control procedure on the attack flows of the
+# calibration set only (CONFIG['risk_type'] = 'fnr').  FNR1 does not depend on
+# prevalence, so the target means the same thing on any network.
+
+FNR_TARGETS = [0.005, 0.01, 0.02, 0.05]
+
+
+def fnr_control_main(out_dir: str = "triage_fnr", seeds=None) -> Dict[str, Any]:
+    seeds = list(seeds if seeds is not None else CONFIG["seeds"])
+    saved = (CONFIG.get("risk_type", "unconditional"), CONFIG["out_dir"])
+    CONFIG["risk_type"], CONFIG["out_dir"] = "fnr", out_dir
+    try:
+        banner("STAGE-1 FNR CONTROL")
+        recs = load_json("fnr_records.json") or []
+        done = {(r["dataset"], r["split_mode"], r["seed"]) for r in recs}
+        if CONFIG["smoke_test"]:
+            settings = [("synthetic", "iid")]
+        else:
+            settings = [(k, m) for k, m in (("unsw", "iid"), ("unsw", "official"),
+                                            ("cicids2017", "iid"))
+                        if k in CONFIG["datasets"]]
+        bundles = {}
+        for key, mode in settings:
+            if key not in bundles:
+                bundles = {key: load_dataset(key, seed=0)}   # one dataset in memory
+            bundle = bundles[key]
+            for seed in seeds:
+                if (bundle.name, mode, seed) in done:
+                    log(f"[checkpoint] {bundle.name} {mode} seed {seed}", 1)
+                    continue
+                set_seed(seed)
+                log(f"{bundle.name}  {mode}  seed {seed}", 0)
+                tr, cal1, cal2, te = make_splits(bundle, seed, mode)
+                pre = Preprocessor().fit(bundle.X.iloc[tr])
+                Xtr, Xc1 = pre.transform(bundle.X.iloc[tr]), pre.transform(bundle.X.iloc[cal1])
+                Xc2, Xte = pre.transform(bundle.X.iloc[cal2]), pre.transform(bundle.X.iloc[te])
+                yte_b, yte_m = bundle.y_bin[te], bundle.y_multi[te]
+                cascade = TriageCascade(seed, len(bundle.class_names)).fit(
+                    Xtr, bundle.y_bin[tr], bundle.y_multi[tr])
+                cascade.calibrate(Xc1, bundle.y_bin[cal1], Xc2, bundle.y_multi[cal2])
+                u = cascade.stage1.predict_uncertainty(Xte)
+                rows = {}
+                for d in FNR_TARGETS:
+                    info = cascade.lambda_for_delta(d)
+                    o = cascade.run(Xte, yte_b, yte_m, u1=u, lambda1=info["lambda"])
+                    mm = core_metrics(yte_b, o["final_bin"], o["final_score"])
+                    unc, fnr1 = stage1_test_risks(yte_b, u["pred"],
+                                                  u["u_total"] <= info["lambda"])
+                    rows[str(d)] = {
+                        "lambda": info["lambda"], "feasible": info["feasible"],
+                        "n_attack_cal": info["n_cal"], "cal_fnr": info["cal_risk"],
+                        "test_stage1_fnr": fnr1, "test_risk_unconditional": unc,
+                        "respected": bool(fnr1 <= d),
+                        "escalation_rate": float(len(o["escalated"]) / len(te)),
+                        "deferral_rate": float(len(o["deferred"]) / len(te)),
+                        "f1_attack": mm["f1_attack"], "fnr_end_to_end": mm["fnr"],
+                        "mcc": mm["mcc"],
+                        "cost": operational_cost(mm, len(o["deferred"]))}
+                    r = rows[str(d)]
+                    log(f"FNR target {d:<6} esc={r['escalation_rate']:6.2%}  "
+                        f"Stage-1 FNR={fnr1:.5f} "
+                        f"({'met' if r['respected'] else 'VIOLATED'})  "
+                        f"F1={r['f1_attack']:.4f}  end-to-end FNR={r['fnr_end_to_end']:.4f}", 1)
+                recs.append({"dataset": bundle.name, "split_mode": mode, "seed": seed,
+                             "attack_prevalence_test": float(np.mean(yte_b == 1)),
+                             "targets": rows})
+                save_json(recs, "fnr_records.json")
+
+        # ---------------------------------------------------------- summary
+        summary = {}
+        for name, mode in sorted({(r["dataset"], r["split_mode"]) for r in recs}):
+            rs = [r for r in recs if (r["dataset"], r["split_mode"]) == (name, mode)]
+            ent = {"n_seeds": len(rs),
+                   "attack_prevalence_test": float(np.mean([r["attack_prevalence_test"] for r in rs]))}
+            for d in FNR_TARGETS:
+                v = [r["targets"][str(d)] for r in rs]
+                ms = lambda k: {"mean": float(np.mean([x[k] for x in v])),
+                                "std": float(np.std([x[k] for x in v]))}
+                ent[str(d)] = {k: ms(k) for k in ("escalation_rate", "test_stage1_fnr",
+                                                  "test_risk_unconditional", "f1_attack",
+                                                  "fnr_end_to_end", "cost", "cal_fnr")}
+                ent[str(d)]["met"] = f"{sum(x['respected'] for x in v)}/{len(v)}"
+                ent[str(d)]["n_attack_cal"] = int(np.mean([x["n_attack_cal"] for x in v]))
+            summary[f"{name}|{mode}"] = ent
+        save_json(summary, "fnr_summary.json")
+        banner("STAGE-1 FNR CONTROL: SUMMARY (mean over seeds)")
+        for k, e in summary.items():
+            log(f"### {k}  ({e['n_seeds']} seeds, attack prevalence "
+                f"{e['attack_prevalence_test']:.3f})")
+            for d in FNR_TARGETS:
+                x = e[str(d)]
+                log(f"  target {d:<6} escalation {x['escalation_rate']['mean']:.3f}"
+                    f"±{x['escalation_rate']['std']:.3f}  Stage-1 FNR "
+                    f"{x['test_stage1_fnr']['mean']:.5f}±{x['test_stage1_fnr']['std']:.5f}"
+                    f"  met {x['met']}  F1 {x['f1_attack']['mean']:.4f}  "
+                    f"end-to-end FNR {x['fnr_end_to_end']['mean']:.4f}", 1)
+        log(f"\nwritten: {ckpt_path('fnr_summary.json')}")
+        return summary
+    finally:
+        CONFIG["risk_type"], CONFIG["out_dir"] = saved
+
+
+# ==============================================================================
+
+def stage1_test_risks(y_bin: np.ndarray, pred1: np.ndarray,
+                      cleared: np.ndarray):
+    '''Both Stage-1 risks on test data:
+    unconditional = P(y=1, yhat1=0, auto-cleared)  (share of all flows)
+    fnr1          = P(yhat1=0, auto-cleared | y=1) (share of attacks)'''
+    miss = (y_bin == 1) & (pred1 == 0) & cleared
+    unc = float(np.mean(miss))
+    n_att = int(np.sum(y_bin == 1))
+    fnr1 = float(miss.sum() / n_att) if n_att else 0.0
+    return unc, fnr1
+
 
 def run_single(bundle: DatasetBundle, seed: int, split_mode: str) -> Dict:
     set_seed(seed)
@@ -1955,7 +2103,8 @@ def run_single(bundle: DatasetBundle, seed: int, split_mode: str) -> Dict:
     # --- validity check: is the Stage-1 risk actually <= delta on test? -----
     u = out["u"]
     cleared = u["u_total"] <= cascade.lambda1
-    test_risk = float(np.mean((yte_b == 1) & (u["pred"] == 0) & cleared))
+    test_risk_unc, test_fnr1 = stage1_test_risks(yte_b, u["pred"], cleared)
+    test_risk = test_fnr1 if CONFIG.get("risk_type") == "fnr" else test_risk_unc
 
     esc_rate = len(out["escalated"]) / len(te)
     def_rate = len(out["deferred"]) / len(te)
@@ -2038,8 +2187,11 @@ def run_single(bundle: DatasetBundle, seed: int, split_mode: str) -> Dict:
         o = cascade.run(Xte, yte_b, yte_m, u1=u_test, lambda1=info["lambda"])
         mm = core_metrics(yte_b, o["final_bin"], o["final_score"])
         cleared_d = u["u_total"] <= info["lambda"]
-        risk_d = float(np.mean((yte_b == 1) & (u["pred"] == 0) & cleared_d))
+        unc_d, fnr_d = stage1_test_risks(yte_b, u["pred"], cleared_d)
+        risk_d = fnr_d if CONFIG.get("risk_type") == "fnr" else unc_d
         delta_sweep[str(dlt)] = {
+            "test_risk_unconditional": unc_d,
+            "test_stage1_fnr": fnr_d,
             "lambda": info["lambda"],
             "cal_risk": info["cal_risk"],
             "feasible": info["feasible"],
@@ -2136,7 +2288,11 @@ def run_single(bundle: DatasetBundle, seed: int, split_mode: str) -> Dict:
         "lambda1": float(cascade.lambda1),
         "rcps_cal_risk": cascade.rcps_info["cal_risk"],
         "rcps_cal_escalation": cascade.rcps_info["cal_escalation_rate"],
+        "risk_type": CONFIG.get("risk_type", "unconditional"),
         "test_stage1_risk": test_risk,
+        "test_stage1_risk_unconditional": test_risk_unc,
+        "test_stage1_fnr": test_fnr1,
+        "attack_prevalence_test": float(np.mean(yte_b == 1)),
         "risk_respected": bool(test_risk <= CONFIG["delta_stage1"]),
         "escalation_rate": float(esc_rate),
         "deferral_rate": float(def_rate),
@@ -2379,6 +2535,10 @@ def main():
 
 
 if __name__ == "__main__":
+    # python triage_ids.py            -> data, main experiments, FNR control
+    # python triage_ids.py --fnr-only -> data, FNR control only (~1 h)
     if not CONFIG["smoke_test"]:
         prepare_data()
-    main()
+    if "--fnr-only" not in sys.argv:
+        main()
+    fnr_control_main()

@@ -2,7 +2,7 @@
 
 Code to reproduce the results of the article *TRIAGE: Risk-Controlled Escalation for Human-in-the-Loop Network Intrusion Detection*.
 
-TRIAGE is a three-tier intrusion detection cascade. A fast random-forest filter resolves most flows. Its escalation threshold is chosen by a distribution-free risk-control procedure (Hoeffding–Bentkus bound with fixed-sequence testing), so the false-negative rate it introduces is bounded in finite samples. Escalated flows go to a gradient-boosted classifier that returns a conformal set of candidate attack classes, and ambiguous flows are sent to a human analyst under an explicit review budget.
+TRIAGE is a three-tier intrusion detection cascade. A fast random-forest filter resolves most flows. Its escalation threshold is chosen by a distribution-free risk-control procedure (Hoeffding–Bentkus bound with fixed-sequence testing), so the risk of auto-clearing attacks is bounded in finite samples (see *What the Stage-1 guarantee controls* below). Escalated flows go to a gradient-boosted classifier that returns a conformal set of candidate attack classes, and ambiguous flows are sent to a human analyst under an explicit review budget.
 
 ## Quick start
 
@@ -13,11 +13,23 @@ TRIAGE is a three-tier intrusion detection cascade. A fast random-forest filter 
 ```bash
 pip install -r requirements.txt
 python triage_ids.py                 # downloads the data, then runs every experiment
+python triage_ids.py --fnr-only      # only the Stage-1 FNR-control experiment (Table 7, ~1 h)
 python analysis.py triage_results    # effect sizes and coverage tables reported in the article
 python make_figures.py triage_results  # redraws Figs. 2-6 into triage_results/paper_figures/
 ```
 
 **Fast checks:** in the notebook, set `SMOKE_TEST = True` (synthetic data, about 1 minute) or `QUICK = True` (real data, one seed instead of six).
+
+## What the Stage-1 guarantee controls
+
+Let s(x) be the Stage-1 uncertainty, ŷ₁ the Stage-1 prediction, λ the escalation threshold (a flow is auto-cleared when s(x) ≤ λ) and π the attack prevalence. Two risks can be controlled, selected by `CONFIG["risk_type"]`:
+
+| `risk_type` | Quantity bounded by δ | Meaning | Used for |
+|---|---|---|---|
+| `"unconditional"` (default) | R(λ) = P(y = 1, ŷ₁ = 0, s(x) ≤ λ) | share of **all flows** that are attacks auto-cleared as benign by Stage 1 | the article's main results (Tables 2–6) |
+| `"fnr"` | FNR₁(λ) = P(ŷ₁ = 0, s(x) ≤ λ \| y = 1) = R(λ)/π | share of **attacks** auto-cleared as benign by Stage 1 (the false-negative rate contributed by Stage 1); calibrated on the attack flows only | the article's Table 7 (`fnr_control_main`) |
+
+In both cases P(risk(λ̂) ≤ δ) ≥ 1 − γ under exchangeable calibration and test data. R depends on attack prevalence (about 64% in UNSW-NB15, typically below 1% in operational networks), so an unconditional target δ corresponds to a Stage-1 FNR of δ/π; FNR₁ does not depend on prevalence. Neither is the end-to-end false-negative rate of the cascade, which also includes errors made by Stage 2 on escalated flows. Every record stores both test-set quantities (`test_stage1_risk_unconditional`, `test_stage1_fnr`).
 
 ## Data
 
@@ -47,6 +59,7 @@ Please cite the dataset authors if you use the data:
 | Table 5, Fig. 4 (per-class coverage, Mondrian) | `analysis.py` | `fig4_mondrian` |
 | Fig. 5 (analyst budget), analyst-error sweep | `budget_sweep`, `analyst_error_sensitivity` in `all_records.json` | `fig5_budget` |
 | Explanations, latency, AURC, active learning (Sec. 6) | `all_records.json`, `al_*.json` | |
+| Table 7 (Stage-1 FNR control) | `fnr_control_main` (notebook step 6) → `triage_fnr/fnr_summary.json` | |
 | Table 6, Fig. 6 (Stage-2 sweep) | `stage2_sensitivity.py` (or the notebook's last section, off by default), then `analysis.py` | `fig6_sensitivity` |
 
 The main run also writes its own diagnostic figures (`fig_*.pdf`) to `triage_results/`.
